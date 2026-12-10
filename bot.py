@@ -44,7 +44,7 @@ def _load_local_env() -> None:
 
 
 _load_local_env()
-_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 
 def _log_media_issue(event: Event, file_path: Path, exc: Exception, category: str) -> None:

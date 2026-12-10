@@ -132,11 +132,16 @@ def _row(order):
 
 def _json(handler, status, obj):
     body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-    handler.send_response(status)
-    handler.send_header("Content-Type", "application/json; charset=utf-8")
-    handler.send_header("Content-Length", str(len(body)))
-    handler.end_headers()
-    handler.wfile.write(body)
+    try:
+        handler.send_response(status)
+        handler.send_header("Content-Type", "application/json; charset=utf-8")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as exc:
+        # LINE/proxy may close a slow webhook connection before our error response.
+        # This is secondary to the original "webhook error" logged by do_POST.
+        print(f"webhook client disconnected before HTTP {status} response: {type(exc).__name__}", flush=True)
 
 
 class Handler(http.server.BaseHTTPRequestHandler):

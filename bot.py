@@ -4,19 +4,74 @@ import json
 import os
 import re
 import difflib
-import base64
+import hashlib
 from collections import defaultdict
 from pathlib import Path
 
 from contract import Event, OrderLine, Reply
-from contract.llm_cache import cached
+from contract.llm_cache import CacheMiss, cached
 
 
 with (Path(__file__).resolve().parent / "menu.json").open(encoding="utf-8") as menu_file:
     MENU = json.load(menu_file)
 
 
-_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+def _load_local_env():
+    """Load repository .env for direct score.py runs; never override real env vars."""
+    env_file = Path(__file__).resolve().parent / ".env"
+    if not env_file.is_file():
+        return
+    for raw_line in env_file.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        name, value = line.split("=", 1)
+        name = name.strip()
+        value = value.strip().strip("\"'")
+        if name:
+            os.environ.setdefault(name, value)
+
+
+_load_local_env()
+_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+
+
+def _media_mime(media_type, path, data):
+    """Choose a Gemini-supported MIME type from the bytes, then the extension."""
+    suffix = Path(path).suffix.lower()
+    if media_type == "image":
+        if data.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg"
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png"
+        if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            return "image/webp"
+        return {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+                ".webp": "image/webp"}.get(suffix, "image/jpeg")
+    if data.startswith(b"RIFF") and data[8:12] == b"WAVE":
+        return "audio/wav"
+    if data.startswith(b"ID3") or (len(data) > 1 and data[0] == 0xFF and data[1] & 0xE0 == 0xE0):
+        return "audio/mpeg"
+    if len(data) >= 8 and data[4:8] == b"ftyp":
+        return "audio/mp4"
+    if data.startswith(b"\x1a\x45\xdf\xa3"):
+        return "audio/webm"
+    return {".m4a": "audio/mp4", ".mp4": "audio/mp4", ".mp3": "audio/mpeg",
+            ".wav": "audio/wav", ".webm": "audio/webm", ".aac": "audio/aac",
+            ".ogg": "audio/ogg"}.get(suffix, "audio/mp4")
+
+
+def _genai_client(api_key):
+    from google import genai
+    from google.genai import types
+
+    return genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(
+            timeout=10000,
+            retry_options=types.HttpRetryOptions(attempts=1),
+        ),
+    )
 
 
 def _ask_model(text):
@@ -25,9 +80,7 @@ def _ask_model(text):
     if not api_key:
         return None
 
-    from google import genai
-
-    client = genai.Client(api_key=api_key)
+    client = _genai_client(api_key)
     items = [
         {"name": item["name"], "aliases": item.get("aliases", [])}
         for item in MENU["items"]
@@ -353,29 +406,37 @@ def handle(event: Event, state):
         return state, []
     if event.type in ("image", "audio"):
         try:
+            if not event.file:
+                raise ValueError("media file path is missing")
             media = Path(event.file).read_bytes()
+            if not media:
+                raise ValueError("media file is empty")
             api_key = os.environ.get("GEMINI_API_KEY")
             if not api_key:
                 raise ValueError("media model not configured")
-            from google import genai
-            client = genai.Client(api_key=api_key)
-            ext = Path(event.file).suffix.lower()
-            mime = ({".m4a": "audio/mp4", ".mp3": "audio/mpeg", ".wav": "audio/wav"}.get(ext, "audio/mp4")
-                    if event.type == "audio" else {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}.get(ext, "image/jpeg"))
+            from google.genai import types
+            client = _genai_client(api_key)
+            mime = _media_mime(event.type, event.file, media)
             instruction = ("請逐字轉錄這段語音為繁體中文，只輸出聽到的文字，不要推測或補充。"
                            if event.type == "audio" else
                            "辨識照片中的手寫飲料訂單，逐列轉成繁體中文純文字，保留人名、品名、大小、甜度、冰塊和杯數；不要猜看不清楚的字。")
             extracted = cached(
-                ["phase2_media", event.type, _MODEL, base64.b64encode(media).decode("ascii")],
+                ["phase2_media", event.type, _MODEL, hashlib.sha256(media).hexdigest(), mime],
                 lambda: client.models.generate_content(
                     model=_MODEL,
-                    contents=[instruction, {"mime_type": mime, "data": media}],
+                    contents=[instruction, types.Part.from_bytes(data=media, mime_type=mime)],
                 ).text,
             )
             if not extracted:
                 raise ValueError("empty media transcription")
             event = Event(id=event.id, ts=event.ts, user=event.user, type="text", text=extracted)
-        except Exception:
+        except CacheMiss:
+            # Let score.py report an unrecorded media response as skipped in replay mode.
+            raise
+        except Exception as exc:
+            # Gemini 429 responses include the quota metric and reset details near
+            # the end; keep enough of the message to diagnose project/billing limits.
+            print(f"media recognition failed ({event.type}): {type(exc).__name__}: {str(exc)[:2000]}", flush=True)
             message = "我目前無法辨識這則語音，請改用文字輸入訂單。" if event.type == "audio" else "我目前無法辨識這張照片，請改用文字輸入訂單。"
             return state, [_clarify(event, message)]
     if event.type != "text" or not isinstance(event.text, str):

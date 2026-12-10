@@ -1,0 +1,3 @@
+https://github.com/jill0819/line-order-bot.git
+
+https://aistudio.google.com/app/apikey

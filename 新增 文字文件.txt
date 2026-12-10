@@ -1,3 +1,12 @@
 https://github.com/jill0819/line-order-bot.git
 
 https://aistudio.google.com/app/apikey
+
+
+
+加入語音後，用 --cache record 先讓模型辨識測資中的語音，再用 --cache replay 重跑評分。兩次都在同一個 PowerShell 視窗、專案根目錄執行。
+py -m pip install -r .\requirements.txt
+$env:GEMINI_API_KEY = "你的 Gemini API 金鑰"
+py -X utf8 .\score.py --phase 2 --bot .\bot.py --cache record
+確認產生的 llm_cache.jsonl 有語音辨識回應後，再執行：
+py -X utf8 .\score.py --phase 2 --bot .\bot.py --cache replay

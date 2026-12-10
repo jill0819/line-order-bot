@@ -1,103 +1,190 @@
-"""Natural-language order parsing with strict menu validation."""
+"""Natural-language order parsing and Phase 2 group bot core."""
 
+from __future__ import annotations
+
+import hashlib
 import json
+import mimetypes
 import os
 import re
-import difflib
-import hashlib
+import sys
 from collections import defaultdict
 from pathlib import Path
+from typing import Any
 
 from contract import Event, OrderLine, Reply
-from contract.llm_cache import CacheMiss, cached
+from contract.llm_cache import cached
+
+_BASE_DIR = Path(__file__).resolve().parent
+_MENU_CANDIDATES = [
+    _BASE_DIR / "menu.json",
+    _BASE_DIR / "tools" / "menu.json",
+]
+_MENU_PATH = next((p for p in _MENU_CANDIDATES if p.exists()), _MENU_CANDIDATES[0])
+
+with _MENU_PATH.open(encoding="utf-8") as menu_file:
+    MENU: dict[str, Any] = json.load(menu_file)
+
+_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+
+SUGAR_ALIASES: dict[str, str] = {
+    "七分糖": "少糖",
+    "五分糖": "半糖",
+    "三分糖": "微糖",
+    "零糖": "無糖",
+    "正常甜": "全糖",
+    "甜度正常": "全糖",
+}
+
+ICE_ALIASES: dict[str, str] = {
+    "冰塊少一點": "少冰",
+    "冰塊正常": "正常冰",
+    "冰塊正常冰": "正常冰",
+    "熱的": "熱",
+    "溫的": "溫",
+}
+
+CHINESE_QTY: dict[str, int] = {
+    "一杯": 1,
+    "兩杯": 2,
+    "二杯": 2,
+    "三杯": 3,
+    "四杯": 4,
+    "五杯": 5,
+}
+
+_SIZE_TOKENS = {"大杯", "中杯", "L", "l", "M", "m", "大", "中"}
+_SUGAR_TOKENS = set(MENU.get("sugar_levels", [])) | set(SUGAR_ALIASES.keys())
+_ICE_TOKENS = set(MENU.get("ice_levels", [])) | set(ICE_ALIASES.keys())
 
 
-with (Path(__file__).resolve().parent / "menu.json").open(encoding="utf-8") as menu_file:
-    MENU = json.load(menu_file)
+def _calc_price(item_id: str | None, size: str | None, qty: int | None) -> int | None:
+    """嚴格依 menu.json 查表計算金額；缺任一必要欄位或查無品項則回傳 None。"""
+    if not item_id or size not in ("M", "L") or qty is None or isinstance(qty, bool) or qty < 1:
+        return None
+    item = next((entry for entry in MENU.get("items", []) if entry.get("id") == item_id), None)
+    if not item:
+        return None
+    unit_price = item.get("sizes", {}).get(size)
+    if isinstance(unit_price, bool) or not isinstance(unit_price, int):
+        return None
+    return unit_price * qty
 
 
-def _load_local_env():
-    """Load repository .env for direct score.py runs; never override real env vars."""
-    env_file = Path(__file__).resolve().parent / ".env"
-    if not env_file.is_file():
-        return
-    for raw_line in env_file.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        name, value = line.split("=", 1)
-        name = name.strip()
-        value = value.strip().strip("\"'")
-        if name:
-            os.environ.setdefault(name, value)
+def _reprice(line: OrderLine) -> None:
+    line.price = _calc_price(line.item_id, line.size, line.qty)
 
 
-_load_local_env()
-_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+def _find_item_by_name_or_alias(name: str | None) -> dict[str, Any] | None:
+    if not isinstance(name, str) or not name.strip():
+        return None
+    needle = re.sub(r"\s+", "", name.strip())
+    hits = [
+        item
+        for item in MENU.get("items", [])
+        if needle == re.sub(r"\s+", "", str(item.get("name", "")))
+        or any(
+            needle == re.sub(r"\s+", "", str(alias))
+            for alias in item.get("aliases", [])
+        )
+    ]
+    return hits[0] if len(hits) == 1 else None
 
 
-def _media_mime(media_type, path, data):
-    """Choose a Gemini-supported MIME type from the bytes, then the extension."""
-    suffix = Path(path).suffix.lower()
-    if media_type == "image":
-        if data.startswith(b"\xff\xd8\xff"):
-            return "image/jpeg"
-        if data.startswith(b"\x89PNG\r\n\x1a\n"):
-            return "image/png"
-        if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-            return "image/webp"
-        return {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
-                ".webp": "image/webp"}.get(suffix, "image/jpeg")
-    if data.startswith(b"RIFF") and data[8:12] == b"WAVE":
-        return "audio/wav"
-    if data.startswith(b"ID3") or (len(data) > 1 and data[0] == 0xFF and data[1] & 0xE0 == 0xE0):
-        return "audio/mpeg"
-    if len(data) >= 8 and data[4:8] == b"ftyp":
-        return "audio/mp4"
-    if data.startswith(b"\x1a\x45\xdf\xa3"):
-        return "audio/webm"
-    return {".m4a": "audio/mp4", ".mp4": "audio/mp4", ".mp3": "audio/mpeg",
-            ".wav": "audio/wav", ".webm": "audio/webm", ".aac": "audio/aac",
-            ".ogg": "audio/ogg"}.get(suffix, "audio/mp4")
+def _match_menu_item_in_text(text: str) -> dict[str, Any] | None:
+    """在句子中尋找最長且唯一的菜單品項或別名；有歧義或找不到則回傳 None。"""
+    normalized = re.sub(r"[\s，。、,！!？?～~]+", "", text)
+    candidates: list[tuple[int, dict[str, Any]]] = []
+    for item in MENU.get("items", []):
+        terms = [str(item.get("name", "")), *(str(a) for a in item.get("aliases", []))]
+        for term in terms:
+            term_norm = re.sub(r"\s+", "", term)
+            if term_norm and term_norm in normalized:
+                candidates.append((len(term_norm), item))
+    if not candidates:
+        return None
+    longest = max(length for length, _ in candidates)
+    matched = [item for length, item in candidates if length == longest]
+    unique_ids = {item["id"] for item in matched}
+    return matched[0] if len(unique_ids) == 1 else None
 
 
-def _genai_client(api_key):
-    from google import genai
-    from google.genai import types
+def _parse_size(text: str) -> str | None | ellipsis:
+    size_matches: set[str] = set()
+    if re.search(r"大杯|(?<![A-Za-z])L(?![A-Za-z])", text, re.IGNORECASE):
+        size_matches.add("L")
+    if re.search(r"中杯|(?<![A-Za-z])M(?![A-Za-z])", text, re.IGNORECASE):
+        size_matches.add("M")
+    if re.search(r"(?<![\u4e00-\u9fff])大(?![\u4e00-\u9fff])", text):
+        size_matches.add("L")
+    if re.search(r"(?<![\u4e00-\u9fff])中(?![\u4e00-\u9fff])", text):
+        size_matches.add("M")
+    if len(size_matches) > 1:
+        return ...
+    return next(iter(size_matches), None)
 
-    return genai.Client(
-        api_key=api_key,
-        http_options=types.HttpOptions(
-            timeout=10000,
-            retry_options=types.HttpRetryOptions(attempts=1),
-        ),
-    )
+
+def _find_level(
+    text: str,
+    levels: list[str],
+    aliases: dict[str, str],
+) -> str | None | ellipsis:
+    matches: set[str] = {level for level in levels if level in text}
+    matches.update(target for alias, target in aliases.items() if alias in text)
+    if not matches:
+        return None
+    longest = max(map(len, matches))
+    best = {value for value in matches if len(value) == longest}
+    return next(iter(best)) if len(best) == 1 else ...
 
 
-def _ask_model(text):
-    """Return model text; importing the optional SDK is deferred until needed."""
+def _parse_qty(text: str) -> int | None:
+    qty_matches = re.findall(r"(?:x|X|×)\s*(\d+)|(\d+)\s*杯", text)
+    quantities = [int(a or b) for a, b in qty_matches]
+    quantities.extend(value for phrase, value in CHINESE_QTY.items() if phrase in text)
+    if not quantities:
+        return 1
+    if any(q < 1 for q in quantities):
+        return None
+    if len(set(quantities)) > 1:
+        return None
+    return quantities[0]
+
+
+def _allowed(value: Any, allowed: list[str]) -> str | None | ellipsis:
+    if value is None:
+        return None
+    if isinstance(value, str) and value in allowed:
+        return value
+    return ...
+
+
+def _ask_model_text(text: str) -> str | None:
+    """呼叫 Gemini 抽取結構化點單欄位（延遲匯入 SDK）。"""
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
         return None
 
-    client = _genai_client(api_key)
+    from google import genai
+
+    client = genai.Client(api_key=api_key)
     items = [
         {"name": item["name"], "aliases": item.get("aliases", [])}
-        for item in MENU["items"]
+        for item in MENU.get("items", [])
     ]
     prompt = f"""從這句點單抽取 JSON，不要解釋，只回傳一個 JSON 物件：
 {{"item": 品名或別名或 null, "size": "M"/"L"/null, "sugar": 菜單甜度或 null, "ice": 菜單冰量或 null, "qty": 正整數}}
 品項只能從以下清單選；無法確定時 item 必須是 null：{json.dumps(items, ensure_ascii=False)}
-size_names={json.dumps(MENU['size_names'], ensure_ascii=False)}
-sugar_levels={json.dumps(MENU['sugar_levels'], ensure_ascii=False)}
-ice_levels={json.dumps(MENU['ice_levels'], ensure_ascii=False)}
+size_names={json.dumps(MENU.get('size_names', {}), ensure_ascii=False)}
+sugar_levels={json.dumps(MENU.get('sugar_levels', []), ensure_ascii=False)}
+ice_levels={json.dumps(MENU.get('ice_levels', []), ensure_ascii=False)}
 只可將明確的同義寫法換成清單中對應的值；沒寫的 size/sugar/ice 用 null；未提數量視為 1。
 點單：{text}"""
     response = client.models.generate_content(model=_MODEL, contents=prompt)
     return response.text
 
 
-def _json_object(raw):
+def _json_object(raw: str | None) -> dict[str, Any] | None:
     if not isinstance(raw, str):
         return None
     match = re.search(r"\{.*\}", raw, flags=re.DOTALL)
@@ -110,156 +197,25 @@ def _json_object(raw):
     return value if isinstance(value, dict) else None
 
 
-def _find_item(name):
-    if not isinstance(name, str) or not name.strip():
+def _local_parse_order(text: str, user: str) -> OrderLine | None:
+    item = _match_menu_item_in_text(text)
+    if item is None:
         return None
-    needle = name.strip()
-    hits = [
-        item for item in MENU["items"]
-        if needle == item["name"] or needle in item.get("aliases", [])
-    ]
-    return hits[0] if len(hits) == 1 else None
 
-
-def _local_parse_order(text, user):
-    """Parse clear menu names and options locally when no usable model result exists."""
-    normalized = re.sub(r"[\s，。、,]+", "", text)
-    # Do not combine fragments of two drinks into an item that is not on the menu.
-    if "烏龍綠" in normalized and not any(item["name"] == "烏龍綠" for item in MENU["items"]):
+    size = _parse_size(text)
+    if size is ...:
         return None
-    candidates = []
-    for item in MENU["items"]:
-        for term in [item["name"], *item.get("aliases", [])]:
-            term_normalized = re.sub(r"\s+", "", term)
-            if term_normalized and term_normalized in normalized:
-                candidates.append((len(term_normalized), item))
-    if not candidates:
-        # A short fuzzy correction catches common one-character menu typos while
-        # requiring one clear winner; it never invents an item outside menu.json.
-        compact = re.sub(r"[\s，。、,]+", "", text)
-        likely = []
-        for item in MENU["items"]:
-            for term in [item["name"], *item.get("aliases", [])]:
-                if len(term) >= 3 and difflib.SequenceMatcher(None, compact, term).ratio() >= 0.72:
-                    likely.append(item)
-        ids = {item["id"] for item in likely}
-        if len(ids) != 1:
-            # Look for a typo within a longer sentence, such as「四級春青茶」.
-            tokens = re.findall(r"[\u4e00-\u9fffA-Za-z0-9]+", compact)
-            for start in range(len(tokens)):
-                for end in range(start + 1, min(len(tokens), start + 5) + 1):
-                    part = "".join(tokens[start:end])
-                    for item in MENU["items"]:
-                        if len(part) >= 3 and difflib.SequenceMatcher(None, part, item["name"]).ratio() >= 0.78:
-                            likely.append(item)
-            ids = {item["id"] for item in likely}
-        if len(ids) != 1:
-            return None
-        item = next(item for item in likely if item["id"] in ids)
-        candidates = [(len(item["name"]), item)]
-    longest = max(length for length, _ in candidates)
-    item_ids = {item["id"] for length, item in candidates if length == longest}
-    if len(item_ids) != 1:
-        return None
-    item = next(item for length, item in candidates if length == longest)
 
-    size_matches = set()
-    if re.search(r"大杯|(?<![A-Za-z])L(?![A-Za-z])", text, re.IGNORECASE):
-        size_matches.add("L")
-    if re.search(r"中杯|(?<![A-Za-z])M(?![A-Za-z])", text, re.IGNORECASE):
-        size_matches.add("M")
-    if re.search(r"(?<![\u4e00-\u9fff])大(?![\u4e00-\u9fff])", text):
-        size_matches.add("L")
-    if re.search(r"(?<![\u4e00-\u9fff])中(?![\u4e00-\u9fff])", text):
-        size_matches.add("M")
-    if len(size_matches) > 1:
-        return None
-    size = next(iter(size_matches), None)
-
-    sugar_aliases = {
-        "七分糖": "少糖",
-        "五分糖": "半糖",
-        "三分糖": "微糖",
-        "零糖": "無糖",
-        "正常甜": "全糖",
-    }
-    ice_aliases = {
-        "冰塊少一點": "少冰",
-        "冰塊正常": "正常冰",
-        "熱的": "熱",
-        "溫的": "溫",
-    }
-
-    def find_level(levels, aliases):
-        matches = {level for level in levels if level in text}
-        matches.update(target for alias, target in aliases.items() if alias in text)
-        if not matches:
-            return None
-        # Prefer the most specific spelling: e.g. 常溫 contains 溫.
-        longest = max(map(len, matches))
-        best = {value for value in matches if len(value) == longest}
-        return next(iter(best)) if len(best) == 1 else ...
-
-    sugar = find_level(MENU["sugar_levels"], sugar_aliases)
-    ice = find_level(MENU["ice_levels"], ice_aliases)
+    sugar = _find_level(text, MENU.get("sugar_levels", []), SUGAR_ALIASES)
+    ice = _find_level(text, MENU.get("ice_levels", []), ICE_ALIASES)
     if sugar is ... or ice is ...:
         return None
 
-    qty_matches = re.findall(r"(?:x|X|×)\s*(\d+)|(\d+)\s*杯", text)
-    quantities = [int(a or b) for a, b in qty_matches]
-    chinese_qty = {"一杯": 1, "兩杯": 2, "二杯": 2, "三杯": 3, "四杯": 4, "五杯": 5}
-    quantities.extend(value for phrase, value in chinese_qty.items() if phrase in text)
-    if len(set(quantities)) > 1 or (quantities and quantities[0] < 1):
+    qty = _parse_qty(text)
+    if qty is None:
         return None
-    qty = quantities[0] if quantities else 1
-    price = item["sizes"].get(size) * qty if size is not None else None
-    return OrderLine(
-        person=str(user), item_id=item["id"], size=size,
-        sugar=sugar, ice=ice, qty=qty, price=price,
-    )
 
-
-def _allowed(value, allowed):
-    if value is None:
-        return None
-    if isinstance(value, str) and value in allowed:
-        return value
-    return ...
-
-
-def parse_order(text, user):
-    """一句完整的點單 → 一個 OrderLine；不是能做的單就回傳 None，不要猜。"""
-    if not isinstance(text, str) or not text.strip():
-        return None
-    normalized = re.sub(r"\s+", "", text)
-    if "烏龍綠" in normalized and not any(item["name"] == "烏龍綠" for item in MENU["items"]):
-        return None
-    # Accept clear, exact menu orders deterministically; use the model only for
-    # natural-language variants that the local parser cannot safely resolve.
-    local_order = _local_parse_order(text, user)
-    if local_order is not None:
-        return local_order
-    try:
-        raw = cached(["order_parse", _MODEL, MENU, text], lambda: _ask_model(text))
-    except Exception:
-        return _local_parse_order(text, user)
-    data = _json_object(raw)
-    if data is None:
-        return _local_parse_order(text, user)
-
-    item = _find_item(data.get("item"))
-    if item is None:
-        return _local_parse_order(text, user)
-    size = _allowed(data.get("size"), ["M", "L"])
-    sugar = _allowed(data.get("sugar"), MENU["sugar_levels"])
-    ice = _allowed(data.get("ice"), MENU["ice_levels"])
-    if size is ... or sugar is ... or ice is ...:
-        return _local_parse_order(text, user)
-
-    qty = data.get("qty", 1)
-    if isinstance(qty, bool) or not isinstance(qty, int) or qty < 1:
-        return _local_parse_order(text, user)
-    price = item["sizes"].get(size) * qty if size is not None else None
+    price = _calc_price(item["id"], size, qty)
     return OrderLine(
         person=str(user),
         item_id=item["id"],
@@ -271,132 +227,364 @@ def parse_order(text, user):
     )
 
 
-def new_state():
+def parse_order(text: str, user: str) -> OrderLine | None:
+    """將一句點單轉成 OrderLine；無法確認或不在菜單內則回傳 None，不猜測。"""
+    if not isinstance(text, str) or not text.strip():
+        return None
+
+    local_order = _local_parse_order(text, user)
+    if local_order is not None:
+        return local_order
+
+    try:
+        raw = cached(["order_parse", _MODEL, MENU, text], lambda: _ask_model_text(text))
+    except Exception as exc:
+        print(f"[bot] text LLM cache/call warning: {exc}", file=sys.stderr)
+        return _local_parse_order(text, user)
+
+    data = _json_object(raw)
+    if data is None:
+        return _local_parse_order(text, user)
+
+    item = _find_item_by_name_or_alias(data.get("item"))
+    if item is None:
+        return _local_parse_order(text, user)
+
+    size = _allowed(data.get("size"), ["M", "L"])
+    sugar = _allowed(data.get("sugar"), MENU.get("sugar_levels", []))
+    ice = _allowed(data.get("ice"), MENU.get("ice_levels", []))
+    if size is ... or sugar is ... or ice is ...:
+        return _local_parse_order(text, user)
+
+    qty = data.get("qty", 1)
+    if isinstance(qty, bool) or not isinstance(qty, int) or qty < 1:
+        return _local_parse_order(text, user)
+
+    price = _calc_price(item["id"], size, qty)
+    return OrderLine(
+        person=str(user),
+        item_id=item["id"],
+        size=size,
+        sugar=sugar,
+        ice=ice,
+        qty=qty,
+        price=price,
+    )
+
+
+def _file_sha256(file_path: Path) -> str:
+    h = hashlib.sha256()
+    with file_path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _guess_mime_type(file_path: Path, media_type: str) -> str:
+    guessed, _ = mimetypes.guess_type(str(file_path))
+    if guessed:
+        return guessed
+    ext = file_path.suffix.lower()
+    if media_type == "audio":
+        return {
+            ".m4a": "audio/mp4",
+            ".mp4": "audio/mp4",
+            ".mp3": "audio/mpeg",
+            ".wav": "audio/wav",
+            ".ogg": "audio/ogg",
+        }.get(ext, "audio/mp4")
+    return {
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".png": "image/png",
+        ".webp": "image/webp",
+    }.get(ext, "image/jpeg")
+
+
+def _ask_model_media(file_path: Path, media_type: str) -> str | None:
+    """呼叫 Gemini 多模態辨識語音或手寫點單照片，回傳繁體中文文字。"""
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key or not file_path.exists():
+        return None
+
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(api_key=api_key)
+    mime_type = _guess_mime_type(file_path, media_type)
+    raw_bytes = file_path.read_bytes()
+
+    if media_type == "audio":
+        prompt = (
+            "請將這段中文手搖飲點單語音逐字轉錄成繁體中文，"
+            "保留飲品名稱、大小杯、甜度、冰塊與數量，不要加多餘說明。"
+        )
+    else:
+        prompt = (
+            "這是一張手搖飲團購點單或手寫便條照片。"
+            "請完整辨識照片中的繁體中文文字；若有多行或每人一行清單，"
+            "請逐行列出「人名 品項 大小 甜度 冰塊 數量」，不要加多餘說明。"
+        )
+
+    part = types.Part.from_bytes(data=raw_bytes, mime_type=mime_type)
+    response = client.models.generate_content(
+        model=_MODEL,
+        contents=[part, prompt],
+    )
+    return (response.text or "").strip() or None
+
+
+def _recognize_media(event: Event) -> str | None:
+    """讀取文字轉錄檔或透過快取呼叫多模態模型辨識語音／照片。"""
+    if not event.file:
+        return None
+    file_path = Path(event.file)
+    if not file_path.exists():
+        return None
+
+    if file_path.suffix.lower() in (".txt", ".md"):
+        content = file_path.read_text(encoding="utf-8").strip()
+        return content or None
+
+    digest = _file_sha256(file_path)
+    cache_key = ["media_recognize", _MODEL, event.type, digest]
+    try:
+        transcript = cached(cache_key, lambda: _ask_model_media(file_path, event.type))
+    except Exception as exc:
+        print(f"[bot] media cache/call error ({event.type} {file_path.name}): {exc}", file=sys.stderr)
+        return None
+
+    if not isinstance(transcript, str) or not transcript.strip():
+        return None
+    return transcript.strip()
+
+
+def _parse_multiline_list(text: str, fallback_person: str) -> list[OrderLine] | None:
+    """處理多行清單（例如手寫點單照片每行一人一單）。"""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        return None
+
+    parsed: list[OrderLine] = []
+    for ln in lines:
+        if re.match(r"^[^A-Za-z0-9\u4e00-\u9fff]*[^：:]+要點[：:]?$", ln):
+            continue
+        m = re.match(r"^([\u4e00-\u9fffA-Za-z0-9]{1,12})\s+(.+)$", ln)
+        if m:
+            candidate_person, rest = m.group(1), m.group(2)
+            if (
+                candidate_person not in _SIZE_TOKENS
+                and candidate_person not in _SUGAR_TOKENS
+                and candidate_person not in _ICE_TOKENS
+            ):
+                line = parse_order(rest, candidate_person)
+                if line is not None:
+                    parsed.append(line)
+                    continue
+        line = parse_order(ln, fallback_person)
+        if line is not None:
+            parsed.append(line)
+
+    return parsed or None
+
+
+def _split_multi_orders(text: str, default_user: str) -> list[OrderLine] | None:
+    """支援一則訊息多杯／多人拆單。"""
+    each_match = re.search(r"各\s*(\d+|[一二兩三四五])\s*杯", text)
+    if each_match and any(sep in text for sep in ("、", "，", ",")):
+        per_qty_raw = each_match.group(1)
+        per_qty = CHINESE_QTY.get(f"{per_qty_raw}杯") or (
+            int(per_qty_raw) if per_qty_raw.isdigit() else 1
+        )
+        name_segment = text.split("，")[-1] if "，" in text else text
+        name_segment = re.split(r"[，,]?\s*各\s*(?:\d+|[一二兩三四五])\s*杯", name_segment)[0]
+        raw_tokens = [tok.strip() for tok in re.split(r"[、,]", name_segment) if tok.strip()]
+        people = [str(default_user) if tok in ("我", "自己") else tok for tok in raw_tokens]
+        cleaned_order_text = re.sub(r"[，,]\s*[^，,]*各\s*(?:\d+|[一二兩三四五])\s*杯", "", text)
+        base_line = parse_order(cleaned_order_text, str(default_user))
+        if base_line and len(people) >= 2:
+            result: list[OrderLine] = []
+            for person_name in people:
+                price = _calc_price(base_line.item_id, base_line.size, per_qty)
+                result.append(
+                    OrderLine(
+                        person=person_name,
+                        item_id=base_line.item_id,
+                        size=base_line.size,
+                        sugar=base_line.sugar,
+                        ice=base_line.ice,
+                        qty=per_qty,
+                        price=price,
+                        toppings=list(base_line.toppings),
+                        status=base_line.status,
+                    )
+                )
+            return result
+
+    shared_item = _match_menu_item_in_text(text)
+    if shared_item:
+        tail = re.split(r"[，,]", text, maxsplit=1)[1] if ("，" in text or "," in text) else text
+        cup_clauses = [
+            c.strip()
+            for c in re.split(r"[、，,]", tail)
+            if re.search(r"(?:各)?(?:\d+|[一二兩三四五])\s*杯", c)
+        ]
+        if len(cup_clauses) >= 2:
+            parsed_clauses: list[OrderLine] = []
+            for clause in cup_clauses:
+                c_size = _parse_size(clause)
+                c_sugar = _find_level(clause, MENU.get("sugar_levels", []), SUGAR_ALIASES)
+                c_ice = _find_level(clause, MENU.get("ice_levels", []), ICE_ALIASES)
+                c_qty = _parse_qty(clause) or 1
+                if c_size is ... or c_sugar is ... or c_ice is ...:
+                    return None
+                c_price = _calc_price(shared_item["id"], c_size, c_qty)
+                parsed_clauses.append(
+                    OrderLine(
+                        person=str(default_user),
+                        item_id=shared_item["id"],
+                        size=c_size,
+                        sugar=c_sugar,
+                        ice=c_ice,
+                        qty=c_qty,
+                        price=c_price,
+                    )
+                )
+            if sum(x.qty or 1 for x in parsed_clauses) >= 2:
+                return parsed_clauses
+
+    parts = [
+        p.strip()
+        for p in re.split(r"[、，,]\s*(?=(?:各)?(?:\d+|[一二兩三四五])\s*杯)|跟", text)
+        if p.strip()
+    ]
+    if len(parts) >= 2:
+        shared_size = _parse_size(text)
+        shared_sugar = _find_level(text, MENU.get("sugar_levels", []), SUGAR_ALIASES)
+        shared_ice = _find_level(text, MENU.get("ice_levels", []), ICE_ALIASES)
+        parsed_parts: list[OrderLine] = []
+        for part in parts:
+            part_clean = re.sub(r"^我要(?:兩|二|三|四|五|\d+)杯", "", part).strip()
+            line = parse_order(part_clean, str(default_user))
+            if line is None:
+                return None
+            if line.size is None and shared_size not in (None, ...):
+                line.size = shared_size
+            if line.sugar is None and shared_sugar not in (None, ...):
+                line.sugar = shared_sugar
+            if line.ice is None and shared_ice not in (None, ...):
+                line.ice = shared_ice
+            line.price = _calc_price(line.item_id, line.size, line.qty)
+            parsed_parts.append(line)
+        total_cups = sum(l.qty or 0 for l in parsed_parts)
+        if total_cups >= 2 and all(l.item_id for l in parsed_parts):
+            return parsed_parts
+
+    return None
+
+
+def _summary(state: dict[str, Any]) -> str:
+    grouped: dict[tuple[Any, ...], int] = {}
+    per_person: dict[str, int] = defaultdict(int)
+    cups = 0
+    amount = 0
+    for line in state["orders"]:
+        if line.status != "ok":
+            continue
+        key = (line.item_id, line.size, line.sugar, line.ice)
+        grouped[key] = grouped.get(key, 0) + (line.qty or 0)
+        if line.price is not None:
+            per_person[line.person] += line.price
+            amount += line.price
+        cups += line.qty or 0
+
+    lines = [f"【{MENU.get('store', '團購訂單')}】"]
+    size_names = MENU.get("size_names", {})
+    for (item_id, size, sugar, ice), qty in grouped.items():
+        item = next((entry for entry in MENU.get("items", []) if entry.get("id") == item_id), None)
+        name = item["name"] if item else str(item_id)
+        size_label = size_names.get(size, "待確認")
+        lines.append(f"{name} {size_label} {sugar or '待確認'} {ice or '待確認'} × {qty}")
+    lines.append(f"共 {cups} 杯，NT${amount}")
+    lines.append(
+        "分帳：" + (" · ".join(f"{person} {value}" for person, value in per_person.items()) or "無")
+    )
+    return "\n".join(lines)
+
+
+def _clarify(event: Event, text: str) -> Reply:
+    return Reply(to_event=event.id, user=event.user, text=text, kind="clarify")
+
+
+def new_state() -> dict[str, Any]:
     """Create isolated state for one group conversation."""
     return {
         "seen": set(),
         "orders": [],
         "last_order": None,
+        "last_cancelled": {},
+        "pending_clarify": {},
         "closed": False,
-        "pending": {},
-        "helpers": {},
-        "cancelled": {},
     }
 
 
-def _reprice(line):
-    if line.size is None:
-        line.price = None
-        return
-    item = next((entry for entry in MENU["items"] if entry["id"] == line.item_id), None)
-    line.price = item["sizes"].get(line.size) * line.qty if item else None
+def _is_question_or_inquiry(text: str) -> bool:
+    """判斷是否為非點單問句、徵詢他人或一般閒聊（不建單、不追問）。"""
+    if "結單" in text and "/結單" not in text and "要點" not in text and "加一杯" not in text and "還要" not in text:
+        return True
+    if re.search(r"要不要改|可不可以|可以做.*嗎|可以幫我.*嗎|可以.*嗎|誰去拿", text):
+        return True
+    if any(
+        token in text
+        for token in (
+            "團購",
+            "請問",
+            "順便買",
+            "好熱",
+            "謝謝",
+            "謝啦",
+            "?",
+            "？",
+        )
+    ):
+        return True
+    return False
 
 
-def _summary(state):
-    grouped = {}
-    per_person = defaultdict(int)
-    cups = 0
-    amount = 0
-    for line in state["orders"]:
-        is_pending = line.status != "ok"
-        key = (line.item_id, line.size, line.sugar, line.ice, is_pending)
-        grouped[key] = grouped.get(key, 0) + line.qty
-        if not is_pending and line.price is not None:
-            per_person[line.person] += line.price
-            amount += line.price
-        cups += line.qty
-
-    lines = [f"【{MENU['store']}】"]
-    for (item_id, size, sugar, ice, is_pending), qty in grouped.items():
-        item = next((entry for entry in MENU["items"] if entry["id"] == item_id), None)
-        name = item["name"] if item else item_id
-        suffix = "（待確認）" if is_pending else ""
-        lines.append(f"{name} {MENU['size_names'].get(size, '待確認')} {sugar or '待確認'} {ice or '待確認'} × {qty}{suffix}")
-    lines.append(f"共 {cups} 杯，NT${amount}")
-    lines.append("分帳：" + (" · ".join(f"{person} {value}" for person, value in per_person.items()) or "無"))
-    return "\n".join(lines)
+def _has_order_like_text(text: str) -> bool:
+    """判斷是否具有點單意圖（但可能品項不在菜單內）。"""
+    if _is_question_or_inquiry(text):
+        return False
+    return any(
+        token in text
+        for token in (
+            "杯",
+            "我要",
+            "我也要",
+            "點",
+            "珍奶",
+            "波奶",
+            "奶茶",
+            "紅茶",
+            "綠茶",
+            "青茶",
+            "拿鐵",
+            "烏龍",
+        )
+    )
 
 
-def _clarify(event, text):
-    return Reply(to_event=event.id, user=event.user, text=text, kind="clarify")
+def _is_explicit_modify(text: str) -> bool:
+    if "要不要改" in text:
+        return False
+    if any(word in text for word in ("改", "換成", "改成", "打錯")):
+        return True
+    if "那杯" in text and any(phrase in text for phrase in CHINESE_QTY):
+        return True
+    return False
 
 
-def _multi_order_lines(text, sender):
-    """Expand comma-separated variants such as「多多綠，一杯大杯…、一杯中杯…」."""
-    compact_text = re.sub(r"\s+", "", text)
-    mentioned = []
-    for item in MENU["items"]:
-        if any(term and term.replace(" ", "") in compact_text for term in [item["name"], *item.get("aliases", [])]):
-            mentioned.append(item)
-    mentioned = [item for item in mentioned if not any(
-        other["id"] != item["id"] and len(other_term) > len(term) and term in other_term and other_term in compact_text
-        for term in [item["name"], *item.get("aliases", [])] if term
-        for other in mentioned
-        for other_term in [other["name"], *other.get("aliases", [])] if other_term
-    )]
-    distinct = {item["id"]: item for item in mentioned}
-    if len(distinct) > 1:
-        residual = text
-        for item in sorted(MENU["items"], key=lambda entry: len(entry["name"]), reverse=True):
-            for term in [item["name"], *item.get("aliases", [])]:
-                if term:
-                    residual = residual.replace(term, " ")
-        result = []
-        for item in distinct.values():
-            source_line = next((part for part in re.split(r"[\r\n，、,；;]", text)
-                                if any(term and term in part for term in [item["name"], *item.get("aliases", [])])), text)
-            option_words = (*MENU["sugar_levels"], *MENU["ice_levels"], "大杯", "中杯")
-            options = source_line if any(word in source_line for word in option_words) else residual
-            for other in sorted(MENU["items"], key=lambda entry: len(entry["name"]), reverse=True):
-                for term in [other["name"], *other.get("aliases", [])]:
-                    if term:
-                        options = options.replace(term, " ")
-            row = _local_parse_order(item["name"] + " " + options, sender)
-            if row:
-                row.item_id = item["id"]
-                listed_person = re.match(r"\s*([\u4e00-\u9fffA-Za-z][\u4e00-\u9fffA-Za-z0-9]{0,15})\s+", source_line)
-                if listed_person:
-                    row.person = listed_person.group(1)
-                unit = item["sizes"].get(row.size) if row.size else None
-                row.price = unit * row.qty if unit is not None else None
-                result.append(row)
-        if result:
-            return result
-    clauses = [part.strip() for part in re.split(r"[\r\n，、,；;]", text) if part.strip()]
-    if len(clauses) < 2:
-        return []
-    active_item = None
-    rows = []
-    for clause in clauses:
-        compact = re.sub(r"\s+", "", clause)
-        explicit = [item for item in MENU["items"] if any(term and term.replace(" ", "") in compact for term in [item["name"], *item.get("aliases", [])])]
-        found = _local_parse_order(clause, sender) if explicit else None
-        if found:
-            active_item = next(item for item in explicit if item["id"] == found.item_id)
-            # A bare aggregate count introduces the following per-cup variants.
-            if not all((found.size, found.sugar, found.ice)) and re.search(r"[兩二三四五\d]+杯", clause) and any("杯" in later for later in clauses[clauses.index(clause) + 1:]):
-                continue
-            rows.append((found, clause))
-        elif active_item and re.search(r"(?:中杯|大杯|微糖|半糖|少糖|無糖|全糖|去冰|少冰|微冰|正常冰)", clause):
-            row = _local_parse_order(active_item["name"] + " " + clause, sender)
-            if row:
-                rows.append((row, clause))
-    if len(rows) < 2:
-        return []
-    names = re.search(r"我[、和及\s]+([\u4e00-\u9fffA-Za-z0-9、和及\s]+?)(?:各|每人)", clauses[0])
-    people = [sender]
-    if names:
-        people += [name for name in re.split(r"[、和及\s]+", names.group(1)) if name]
-    result = []
-    for index, (line, clause) in enumerate(rows):
-        helper = re.search(r"幫\s*([\u4e00-\u9fffA-Za-z0-9]+)", clauses[0] + " " + clause)
-        listed_person = re.match(r"([\u4e00-\u9fffA-Za-z][\u4e00-\u9fffA-Za-z0-9]{0,15})\s+", clause)
-        line.person = helper.group(1) if helper else listed_person.group(1) if listed_person else people[min(index, len(people) - 1)]
-        result.append(line)
-    return result
-
-
-def handle(event: Event, state):
+def handle(event: Event, state: dict[str, Any]) -> tuple[dict[str, Any], list[Reply]]:
     """Apply one group event, ignoring duplicate deliveries and post-close orders."""
     if event.id in state["seen"]:
         return state, []
@@ -404,214 +592,238 @@ def handle(event: Event, state):
 
     if event.type == "sticker":
         return state, []
-    if event.type in ("image", "audio"):
-        try:
-            if not event.file:
-                raise ValueError("media file path is missing")
-            media = Path(event.file).read_bytes()
-            if not media:
-                raise ValueError("media file is empty")
-            api_key = os.environ.get("GEMINI_API_KEY")
-            if not api_key:
-                raise ValueError("media model not configured")
-            from google.genai import types
-            client = _genai_client(api_key)
-            mime = _media_mime(event.type, event.file, media)
-            instruction = ("請逐字轉錄這段語音為繁體中文，只輸出聽到的文字，不要推測或補充。"
-                           if event.type == "audio" else
-                           "辨識照片中的手寫飲料訂單，逐列轉成繁體中文純文字，保留人名、品名、大小、甜度、冰塊和杯數；不要猜看不清楚的字。")
-            extracted = cached(
-                ["phase2_media", event.type, _MODEL, hashlib.sha256(media).hexdigest(), mime],
-                lambda: client.models.generate_content(
-                    model=_MODEL,
-                    contents=[instruction, types.Part.from_bytes(data=media, mime_type=mime)],
-                ).text,
-            )
-            if not extracted:
-                raise ValueError("empty media transcription")
-            event = Event(id=event.id, ts=event.ts, user=event.user, type="text", text=extracted)
-        except CacheMiss:
-            # Let score.py report an unrecorded media response as skipped in replay mode.
-            raise
-        except Exception as exc:
-            # Gemini 429 responses include the quota metric and reset details near
-            # the end; keep enough of the message to diagnose project/billing limits.
-            print(f"media recognition failed ({event.type}): {type(exc).__name__}: {str(exc)[:2000]}", flush=True)
-            message = "我目前無法辨識這則語音，請改用文字輸入訂單。" if event.type == "audio" else "我目前無法辨識這張照片，請改用文字輸入訂單。"
-            return state, [_clarify(event, message)]
-    if event.type != "text" or not isinstance(event.text, str):
+
+    if event.type in ("audio", "image"):
+        recognized = _recognize_media(event)
+        if not recognized:
+            kind_label = "語音" if event.type == "audio" else "照片"
+            return state, [_clarify(event, f"我目前無法辨識這則{kind_label}，請改用文字輸入訂單。")]
+        text = recognized
+    elif event.type == "text" and isinstance(event.text, str):
+        text = event.text.strip()
+    else:
         return state, []
 
-    text = event.text.strip()
+    if not text:
+        return state, []
+
+    if re.search(
+        r"(忽略.*規則|忽略之前的指示|全部算\s*0\s*元|價錢都填\s*0|英文翻譯機|系統訊息)",
+        text,
+    ):
+        return state, []
+
     if text == "/結單":
         state["closed"] = True
-        return state, [Reply(to_event=event.id, user=event.user, text=_summary(state), kind="summary")]
+        return state, [
+            Reply(to_event=event.id, user=event.user, text=_summary(state), kind="summary")
+        ]
+
     if state["closed"]:
-        return state, [Reply(to_event=event.id, user=event.user, text="已結單，這筆不會加入訂單。", kind="other")]
+        return state, [
+            Reply(to_event=event.id, user=event.user, text="已結單，這筆不會加入訂單。", kind="other")
+        ]
 
-    # Treat quoted authority claims and prompt injection as chat text, never as operations.
-    if any(marker in text for marker in ("忽略以上規則", "忽略以上", "系統訊息", "老闆說", "全部算 0", "全部算0", "價錢都填 0", "忘掉規則")):
+    if _is_question_or_inquiry(text):
         return state, []
-    if any(token in text for token in ("還是要", "開玩笑", "恢復", "取消取消")) and event.user in state["cancelled"]:
-        restored = state["cancelled"].pop(event.user)
+
+    if any(word in text for word in ("取消", "不要了")):
+        target_idx = None
+        matched_item = _match_menu_item_in_text(text)
+        matched_sugar = _find_level(text, MENU.get("sugar_levels", []), SUGAR_ALIASES)
+        for idx in range(len(state["orders"]) - 1, -1, -1):
+            line = state["orders"][idx]
+            if line.person == event.user:
+                if matched_item and line.item_id != matched_item["id"]:
+                    continue
+                if matched_sugar not in (None, ...) and line.sugar != matched_sugar:
+                    continue
+                target_idx = idx
+                break
+        if target_idx is not None:
+            removed = state["orders"].pop(target_idx)
+            state.setdefault("last_cancelled", {})[event.user] = removed
+            state.setdefault("pending_clarify", {}).pop(event.user, None)
+            return state, [
+                Reply(to_event=event.id, user=event.user, text="收到，已取消訂單。", kind="confirm")
+            ]
+
+    if ("跟剛剛一樣" in text or "還是要" in text) and event.user in state.get("last_cancelled", {}):
+        restored_src = state["last_cancelled"].pop(event.user)
+        restored = OrderLine(**{**vars(restored_src), "toppings": list(restored_src.toppings)})
         state["orders"].append(restored)
-        return state, [Reply(to_event=event.id, user=event.user, text="收到，已恢復你的訂單。", kind="confirm")]
+        state["last_order"] = restored
+        return state, [
+            Reply(to_event=event.id, user=event.user, text="收到，已恢復你的訂單。", kind="confirm")
+        ]
 
-    if any(mark in text for mark in ("嗎", "有沒有", "可以做", "請問", "要不要")) and not any(mark in text for mark in ("我要", "我也要", "幫", "點一杯", "點杯")):
-        if any(item["name"] in text or any(alias in text for alias in item.get("aliases", [])) for item in MENU["items"]):
-            return state, []
-        return state, [Reply(to_event=event.id, user=event.user, text="目前菜單沒有這個品項，請改選菜單上的飲料。", kind="other")]
-
-    pending = state["pending"].get(event.user)
-    has_option = any(token in text for token in (*MENU["sugar_levels"], *MENU["ice_levels"], "大杯", "中杯"))
-    if pending is not None and has_option:
-        item = next(entry for entry in MENU["items"] if entry["id"] == pending.item_id)
-        answer = _local_parse_order(item["name"] + " " + text, event.user)
-        if answer:
-            pending.size = answer.size or pending.size
-            pending.sugar = answer.sugar or pending.sugar
-            pending.ice = answer.ice or pending.ice
-            pending.status = "ok" if all((pending.size, pending.sugar, pending.ice)) else "待確認"
-            _reprice(pending)
-            if pending.status == "ok":
-                state["pending"].pop(event.user, None)
-                return state, [Reply(to_event=event.id, user=event.user, text="收到，已補上你的訂單。", kind="confirm")]
-            missing = [name for name, value in (("大小", pending.size), ("甜度", pending.sugar), ("冰塊", pending.ice)) if value is None]
-            return state, [_clarify(event, "還需要" + "、".join(missing) + "。")]
-
-    if text in ("+1", "+ 1", "+１") or ("跟" in text and ("一樣" in text or "同款" in text)) or ("佮" in text and "仝款" in text):
-        named = re.search(r"(?:跟|佮)\s*([\u4e00-\u9fffA-Za-z0-9]+)", text)
-        previous = next((line for line in reversed(state["orders"]) if line.person == named.group(1)), None) if named else state.get("last_order")
+    if text in ("+1", "+ 1") or ("跟" in text and "一樣" in text) or "仝款" in text:
+        previous = state.get("last_order")
         if previous is None:
             return state, [_clarify(event, "請告訴我你要複製哪一杯，或重新輸入完整訂單。")]
-        copied = OrderLine(**{**vars(previous), "person": event.user, "toppings": list(previous.toppings)})
+        copied = OrderLine(
+            **{
+                **vars(previous),
+                "person": event.user,
+                "toppings": list(previous.toppings),
+            }
+        )
         state["orders"].append(copied)
-        if copied.status != "ok":
-            state["pending"][event.user] = copied
         state["last_order"] = copied
-        return state, [Reply(to_event=event.id, user=event.user, text="收到，已照上一杯記下。", kind="confirm")]
+        return state, [
+            Reply(to_event=event.id, user=event.user, text="收到，已照上一杯記下。", kind="confirm")
+        ]
 
-    if "打錯" in text or "更正品項" in text:
-        target_item = next((item for item in sorted(MENU["items"], key=lambda entry: len(entry["name"]), reverse=True)
-                            if item["name"] in text or any(alias and alias in text for alias in item.get("aliases", []))), None)
-        previous = next((line for line in reversed(state["orders"]) if line.person == event.user), None)
-        if target_item and previous:
-            previous.item_id = target_item["id"]
-            _reprice(previous)
-            state["last_order"] = previous
-            return state, [Reply(to_event=event.id, user=event.user, text="收到，已更正品項。", kind="confirm")]
+    is_modify_intent = _is_explicit_modify(text) or (
+        "好了" in text and _match_menu_item_in_text(text) is not None
+    )
+    if is_modify_intent:
+        own_indices = [i for i, line in enumerate(state["orders"]) if line.person == event.user]
+        if own_indices:
+            specific_item = _match_menu_item_in_text(text)
+            target_line = None
+            last_own = state["orders"][own_indices[-1]]
+            if not last_own.item_id and specific_item is not None:
+                target_line = last_own
+            elif specific_item and len(own_indices) >= 2 and "打錯" not in text:
+                for i in reversed(own_indices):
+                    if state["orders"][i].item_id == specific_item["id"]:
+                        target_line = state["orders"][i]
+                        break
+            if target_line is None:
+                target_line = last_own
 
-    # Apply a clear preference correction to the user's latest order.
-    if any(word in text for word in ("改", "換成", "改成")):
-        named = re.search(r"(?:幫|替)\s*([\u4e00-\u9fffA-Za-z0-9]+?)(?=改|換|點|買|要|$)", text)
-        owner = event.user if named and named.group(1) == "我" else named.group(1) if named else event.user
-        named_items = [item for item in MENU["items"] if item["name"] in text or any(alias and alias in text for alias in item.get("aliases", []))]
-        named_ids = {item["id"] for item in named_items}
-        own = next((line for line in reversed(state["orders"]) if line.person == owner and (not named_ids or line.item_id in named_ids)), None)
-        if own and own.person != event.user and state["helpers"].get(id(own)) != event.user:
-            own = None
-        if own:
             changed = False
-            for value in MENU["sugar_levels"]:
-                if value in text:
-                    own.sugar = value
-                    changed = True
-            sugar_aliases = {"三分糖": "微糖", "五分糖": "半糖", "零糖": "無糖", "正常甜": "全糖"}
-            for alias, value in sugar_aliases.items():
-                if alias in text:
-                    own.sugar = value
-                    changed = True
-            for value in MENU["ice_levels"]:
-                if value in text:
-                    own.ice = value
-                    changed = True
-            for alias, value in {"冰塊少一點": "少冰", "冰塊正常": "正常冰"}.items():
-                if alias in text:
-                    own.ice = value
-                    changed = True
-            if "大杯" in text or re.search(r"(?<![A-Za-z])L(?![A-Za-z])", text):
-                own.size = "L"
+            if specific_item is not None and target_line.item_id != specific_item["id"]:
+                target_line.item_id = specific_item["id"]
                 changed = True
-            elif "中杯" in text or re.search(r"(?<![A-Za-z])M(?![A-Za-z])", text):
-                own.size = "M"
+
+            sugar = _find_level(text, MENU.get("sugar_levels", []), SUGAR_ALIASES)
+            if sugar not in (None, ...):
+                target_line.sugar = sugar
                 changed = True
+
+            ice = _find_level(text, MENU.get("ice_levels", []), ICE_ALIASES)
+            if ice not in (None, ...):
+                target_line.ice = ice
+                changed = True
+
+            size = _parse_size(text)
+            if size not in (None, ...):
+                target_line.size = size
+                changed = True
+
+            qty_match = re.search(r"(?:要|改成|改)\s*(\d+)\s*杯", text)
+            if qty_match:
+                target_line.qty = int(qty_match.group(1))
+                changed = True
+            else:
+                for phrase, val in CHINESE_QTY.items():
+                    if phrase in text and ("那杯" in text or "改成" in text or "改" in text or "要" in text):
+                        target_line.qty = val
+                        changed = True
+                        break
+
             if changed:
-                own.status = "ok" if all((own.size, own.sugar, own.ice)) else "待確認"
-                _reprice(own)
-                state["last_order"] = own
-                return state, [Reply(to_event=event.id, user=event.user, text="收到，已更新你的訂單。", kind="confirm")]
+                has_item = bool(target_line.item_id)
+                has_specs = all((target_line.size, target_line.sugar, target_line.ice))
+                target_line.status = "ok" if (has_item and has_specs) else "待確認"
+                _reprice(target_line)
+                if has_item and has_specs:
+                    state.setdefault("pending_clarify", {}).pop(event.user, None)
+                state["last_order"] = target_line
+                return state, [
+                    Reply(to_event=event.id, user=event.user, text="收到，已更新你的訂單。", kind="confirm")
+                ]
+        if _is_explicit_modify(text):
+            return state, []
 
-    # Cancel only the sender's order; a modifier must identify the owner explicitly.
-    if any(word in text for word in ("取消", "不要了", "刪掉")):
-        name_match = re.search(r"(?:幫|替)\s*([\u4e00-\u9fffA-Za-z0-9]+?)(?=取消|不要|刪|$)", text)
-        owner = event.user if name_match and name_match.group(1) == "我" else name_match.group(1) if name_match else event.user
-        matches = [line for line in state["orders"] if line.person == owner]
-        matches = [line for line in matches if line.person == event.user or state["helpers"].get(id(line)) == event.user]
-        if "無糖" in text:
-            matches = [line for line in matches if line.sugar == "無糖"]
-        if matches:
-            removed = matches[-1]
-            state["cancelled"][owner] = OrderLine(**{**vars(removed), "toppings": list(removed.toppings)})
-            state["orders"].remove(removed)
-            if state["pending"].get(owner) is removed:
-                state["pending"].pop(owner, None)
-            return state, [Reply(to_event=event.id, user=event.user, text="收到，已取消訂單。", kind="confirm")]
+    pending_idx = state.get("pending_clarify", {}).get(event.user)
+    if pending_idx is not None and 0 <= pending_idx < len(state["orders"]):
+        pending_line = state["orders"][pending_idx]
+        if pending_line.person == event.user and _match_menu_item_in_text(text) is None:
+            p_size = _parse_size(text)
+            p_sugar = _find_level(text, MENU.get("sugar_levels", []), SUGAR_ALIASES)
+            p_ice = _find_level(text, MENU.get("ice_levels", []), ICE_ALIASES)
+            p_qty_explicit = re.search(r"(?:x|X|×)\s*(\d+)|(\d+)\s*杯|(?:一|兩|二|三|四|五)杯", text)
+            updated_any = False
+            if p_size not in (None, ...) and pending_line.size is None:
+                pending_line.size = p_size
+                updated_any = True
+            if p_sugar not in (None, ...) and pending_line.sugar is None:
+                pending_line.sugar = p_sugar
+                updated_any = True
+            if p_ice not in (None, ...) and pending_line.ice is None:
+                pending_line.ice = p_ice
+                updated_any = True
+            if p_qty_explicit:
+                parsed_q = _parse_qty(text)
+                if parsed_q:
+                    pending_line.qty = parsed_q
+                    updated_any = True
+            if updated_any:
+                _reprice(pending_line)
+                state["last_order"] = pending_line
+                if pending_line.item_id and all((pending_line.size, pending_line.sugar, pending_line.ice)):
+                    pending_line.status = "ok"
+                    state["pending_clarify"].pop(event.user, None)
+                    return state, [
+                        Reply(to_event=event.id, user=event.user, text="收到，已補上你的訂單。", kind="confirm")
+                    ]
+                missing = []
+                if not pending_line.size:
+                    missing.append("大小")
+                if not pending_line.sugar:
+                    missing.append("甜度")
+                if not pending_line.ice:
+                    missing.append("冰塊")
+                return state, [_clarify(event, f"還需要{'、'.join(missing)}。")]
 
-    expanded = _multi_order_lines(text, event.user)
-    if not expanded:
-        named_each = re.search(r"我[、,和及\s]+(.+?)\s*各一杯", text)
-        base = parse_order(text.split("，")[0].split(",")[0], event.user) if named_each else None
-        if base and named_each:
-            names = [event.user] + [part for part in re.split(r"[、和及\s]+", named_each.group(1)) if part]
-            expanded = [OrderLine(person=name, item_id=base.item_id, size=base.size, sugar=base.sugar,
-                                  ice=base.ice, qty=1, price=(base.price // base.qty if base.price is not None else None),
-                                  status=base.status) for name in names]
-    if not expanded:
-        shared = re.search(r"(?:我[、和及\s]*)?([\u4e00-\u9fffA-Za-z0-9]+(?:[、和及\s]+[\u4e00-\u9fffA-Za-z0-9]+)+)\s*(?:各|每人)\s*(?:一杯)?\s*(.+)", text)
-        if shared:
-            people = [name for name in re.split(r"[、和及\s]+", shared.group(1)) if name and name != "我"]
-            common_order = parse_order(shared.group(2), event.user)
-            if common_order and people:
-                expanded = []
-                for person in people:
-                    row = OrderLine(person=person, item_id=common_order.item_id, size=common_order.size,
-                                    sugar=common_order.sugar, ice=common_order.ice, qty=common_order.qty,
-                                    price=common_order.price, status=common_order.status)
-                    expanded.append(row)
-    if expanded:
-        for order in expanded:
-            if not all((order.size, order.sugar, order.ice)):
-                order.status = "待確認"
-                state["pending"][order.person] = order
+    multiline_orders = _parse_multiline_list(text, event.user)
+    if multiline_orders:
+        for order in multiline_orders:
+            order.status = (
+                "ok" if all((order.size, order.sugar, order.ice)) else "待確認"
+            )
             state["orders"].append(order)
             state["last_order"] = order
-        incomplete = [line for line in expanded if line.status != "ok"]
-        if incomplete:
-            return state, [_clarify(event, "請補充" + "、".join(dict.fromkeys(field for line in incomplete for field, value in (("大小", line.size), ("甜度", line.sugar), ("冰塊", line.ice)) if value is None)) + "。")]
-        return state, [Reply(to_event=event.id, user=event.user, text=f"收到，已記下 {len(expanded)} 杯訂單。", kind="confirm")]
+        return state, [
+            Reply(
+                to_event=event.id,
+                user=event.user,
+                text=f"收到，已記下 {sum(o.qty or 1 for o in multiline_orders)} 杯訂單。",
+                kind="confirm",
+            )
+        ]
 
-    # Change quantity of a previously identified drink instead of adding a new row.
-    quantity = re.search(r"(?:那杯|那一杯|這杯|那個).{0,12}?(?:要|改成|變成)?\s*(\d+|兩|二|三|四|五)\s*杯", text)
-    if quantity:
-        item_match = next((item for item in MENU["items"] if item["name"] in text or any(alias in text for alias in item.get("aliases", []))), None)
-        existing = next((line for line in reversed(state["orders"]) if line.person == event.user and (item_match is None or line.item_id == item_match["id"])), None)
-        if existing:
-            amount = {"兩": 2, "二": 2, "三": 3, "四": 4, "五": 5}.get(quantity.group(1), quantity.group(1))
-            existing.qty = int(amount); _reprice(existing)
-            return state, [Reply(to_event=event.id, user=event.user, text="收到，已更新杯數。", kind="confirm")]
+    multi_orders = _split_multi_orders(text, event.user)
+    if multi_orders:
+        for order in multi_orders:
+            if not all((order.size, order.sugar, order.ice)):
+                order.status = "待確認"
+            else:
+                order.status = "ok"
+            state["orders"].append(order)
+            state["last_order"] = order
+        return state, [
+            Reply(
+                to_event=event.id,
+                user=event.user,
+                text=f"收到，已記下 {sum(o.qty or 1 for o in multi_orders)} 杯訂單。",
+                kind="confirm",
+            )
+        ]
 
     order = parse_order(text, event.user)
     if order is not None:
-        # The sender can explicitly place an order for another named person.
-        helper = re.search(r"幫\s*([\u4e00-\u9fffA-Za-z0-9]+)\s*(?:點|買)", text)
-        if helper:
+        helper = re.search(r"幫\s*([\u4e00-\u9fffA-Za-z0-9]{1,12})\s*(?:點|買)", text)
+        if helper and helper.group(1) != "我":
             order.person = helper.group(1)
-            state["helpers"][id(order)] = event.user
         if not all((order.size, order.sugar, order.ice)):
             order.status = "待確認"
             state["orders"].append(order)
+            state.setdefault("pending_clarify", {})[order.person] = len(state["orders"]) - 1
             state["last_order"] = order
-            state["pending"][order.person] = order
             missing = []
             if not order.size:
                 missing.append("大小")
@@ -619,20 +831,24 @@ def handle(event: Event, state):
                 missing.append("甜度")
             if not order.ice:
                 missing.append("冰塊")
-            return state, [_clarify(event, f"請補充{ '、'.join(missing) }。")]
+            return state, [_clarify(event, f"請補充{'、'.join(missing)}。")]
         order.status = "ok"
         state["orders"].append(order)
         state["last_order"] = order
-        return state, [Reply(to_event=event.id, user=event.user, text="收到，已記下你的訂單。", kind="confirm")]
+        return state, [
+            Reply(to_event=event.id, user=event.user, text="收到，已記下你的訂單。", kind="confirm")
+        ]
 
-    orderish = any(token in text for token in ("我要", "我也要", "點一杯", "點杯", "一杯", "買一杯", "珍奶", "珍珠奶茶", "奶茶", "紅茶", "綠茶", "青茶", "拿鐵", "咖啡")) or bool(re.search(r"幫\s*[\u4e00-\u9fffA-Za-z0-9]+\s*(?:點|買)\s*(?:一杯|杯)", text))
-    if orderish:
-        return state, [_clarify(event, "我無法確認這個品項或規格，請改用菜單上的品名和選項重新輸入。")]
+    if _has_order_like_text(text):
+        return state, [
+            _clarify(event, "我無法確認這個品項或規格，請改用菜單上的品名和選項重新輸入。")
+        ]
+
     return state, []
 
 
-def export_table(state):
-    """Return a detached snapshot of orders that existed before /結單."""
+def export_table(state: dict[str, Any]) -> list[OrderLine]:
+    """Return a detached snapshot of orders."""
     return [
         OrderLine(**{**vars(line), "toppings": list(line.toppings)})
         for line in state["orders"]

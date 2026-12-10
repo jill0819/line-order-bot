@@ -8,12 +8,13 @@ import mimetypes
 import os
 import re
 import sys
+from datetime import datetime, timezone
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
 from contract import Event, OrderLine, Reply
-from contract.llm_cache import cached
+from contract.llm_cache import CacheMiss, cached
 
 _BASE_DIR = Path(__file__).resolve().parent
 _MENU_CANDIDATES = [
@@ -25,7 +26,48 @@ _MENU_PATH = next((p for p in _MENU_CANDIDATES if p.exists()), _MENU_CANDIDATES[
 with _MENU_PATH.open(encoding="utf-8") as menu_file:
     MENU: dict[str, Any] = json.load(menu_file)
 
+
+def _load_local_env() -> None:
+    """Load root .env for direct score.py runs, without overriding shell vars."""
+    env_file = _BASE_DIR / ".env"
+    if not env_file.is_file():
+        return
+    for raw_line in env_file.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip("\"'")
+        if key:
+            os.environ.setdefault(key, value)
+
+
+_load_local_env()
 _MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+
+
+def _log_media_issue(event: Event, file_path: Path, exc: Exception, category: str) -> None:
+    record = {
+        "time_utc": datetime.now(timezone.utc).isoformat(),
+        "category": category,
+        "media_type": event.type,
+        "file": file_path.name,
+        "model": _MODEL,
+        "error_type": type(exc).__name__,
+        "error": str(exc)[:2000],
+    }
+    line = json.dumps(record, ensure_ascii=False)
+    print(f"[bot] media {category} ({event.type} {file_path.name}): {record['error_type']}: {record['error']}", file=sys.stderr)
+
+    configured_path = Path(os.environ.get("MEDIA_ERROR_LOG", "media_errors.jsonl"))
+    log_path = configured_path if configured_path.is_absolute() else _BASE_DIR / configured_path
+    try:
+        with log_path.open("a", encoding="utf-8") as log_file:
+            log_file.write(line + "\n")
+            log_file.flush()
+    except OSError as log_exc:
+        print(f"[bot] cannot write media log {log_path}: {type(log_exc).__name__}: {log_exc}", file=sys.stderr)
 
 SUGAR_ALIASES: dict[str, str] = {
     "七分糖": "少糖",
@@ -304,8 +346,10 @@ def _guess_mime_type(file_path: Path, media_type: str) -> str:
 def _ask_model_media(file_path: Path, media_type: str) -> str | None:
     """呼叫 Gemini 多模態辨識語音或手寫點單照片，回傳繁體中文文字。"""
     api_key = os.environ.get("GEMINI_API_KEY")
-    if not api_key or not file_path.exists():
-        return None
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY is not configured")
+    if not file_path.exists():
+        raise FileNotFoundError(f"media file does not exist: {file_path}")
 
     from google import genai
     from google.genai import types
@@ -350,13 +394,22 @@ def _recognize_media(event: Event) -> str | None:
     cache_key = ["media_recognize", _MODEL, event.type, digest]
     try:
         transcript = cached(cache_key, lambda: _ask_model_media(file_path, event.type))
+    except CacheMiss as exc:
+        _log_media_issue(event, file_path, exc, "cache miss")
+        raise
     except Exception as exc:
-        print(f"[bot] media cache/call error ({event.type} {file_path.name}): {exc}", file=sys.stderr)
+        _log_media_issue(event, file_path, exc, "API/call error")
         return None
 
     if not isinstance(transcript, str) or not transcript.strip():
         return None
-    return transcript.strip()
+    transcript = transcript.strip()
+    if event.type == "audio":
+        # ASR may insert spaces between every Han character (e.g. "無 糖 去 冰").
+        # Chinese does not need word-separating spaces; remove horizontal spaces
+        # before order parsing while preserving any line boundaries.
+        transcript = re.sub(r"[ \t\f\v]+", "", transcript)
+    return transcript
 
 
 def _parse_multiline_list(text: str, fallback_person: str) -> list[OrderLine] | None:

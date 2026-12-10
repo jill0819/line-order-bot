@@ -1,0 +1,2 @@
+# Cloud speech transcription and handwritten order image extraction in bot.py.
+google-genai==3.8.0
